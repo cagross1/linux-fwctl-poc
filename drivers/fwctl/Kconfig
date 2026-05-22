@@ -44,8 +44,10 @@ config FWCTL_PDS
 
 config FWCTL_IETH
 	tristate "Intel ice and ixd fwctl driver"
-	depends on ICE || IXD
+	depends on ICE || IXD || COMPILE_TEST
 	help
 	  Access debug and configuration information of the Intel ethernet cards
 	  supported by ice and ixd driver
+
+source "drivers/fwctl/poc/Kconfig"
 endif

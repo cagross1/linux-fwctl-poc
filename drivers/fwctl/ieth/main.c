@@ -8,6 +8,8 @@
 #include <uapi/fwctl/fwctl.h>
 #include <uapi/fwctl/ieth.h>
 
+#define IETHCTL_LOG_PREFIX "ieth_fwctl: "
+
 struct iethctl_uctx {
 	struct fwctl_uctx uctx;
 	u32 uctx_caps;
@@ -52,7 +54,63 @@ static void *iethctl_info(struct fwctl_uctx *uctx, size_t *length)
 static bool iethctl_validate_rpc(const struct fwctl_rpc_ieth *rpc,
 				 enum fwctl_rpc_scope scope)
 {
-	/* TODO: validate opcode here, we need to know what we want to support */
+	/* Validate opcode is within supported range */
+	if (rpc->opcode >= __FWCTL_IETH_CMD_MAX) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: opcode %u >= max %u\n",
+			 rpc->opcode, __FWCTL_IETH_CMD_MAX);
+		return false;
+	}
+
+	/*
+	 * Descriptor must be exactly FWCTL_IETH_AQ_DESC_SIZE (32 bytes)
+	 * if present, or 0 for query-only operations.
+	 */
+	if (rpc->desc_len && rpc->desc_len != FWCTL_IETH_AQ_DESC_SIZE) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: desc_len %u != %u\n",
+			 rpc->desc_len, FWCTL_IETH_AQ_DESC_SIZE);
+		return false;
+	}
+
+	/* Payload cannot exceed maximum */
+	if (rpc->payload_len > FWCTL_IETH_MAX_PAYLOAD) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: payload_len %u > max %u\n",
+			 rpc->payload_len, FWCTL_IETH_MAX_PAYLOAD);
+		return false;
+	}
+
+	/* Pointer/length consistency: length > 0 requires non-NULL pointer */
+	if (rpc->desc_len && !rpc->desc) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: desc_len %u but desc ptr NULL\n",
+			 rpc->desc_len);
+		return false;
+	}
+	if (rpc->payload_len && !rpc->payload) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: payload_len %u but payload ptr NULL\n",
+			 rpc->payload_len);
+		return false;
+	}
+
+	/*
+	 * SEND_COMMANDS requires a descriptor (it's the AQ command).
+	 * QUERY_COMMANDS may or may not have a descriptor.
+	 */
+	if (rpc->opcode == FWCTL_IETH_SEND_COMMANDS && !rpc->desc_len) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: SEND requires descriptor\n");
+		return false;
+	}
+
+	/*
+	 * Scope gating: SEND_COMMANDS requires at least DEBUG_WRITE scope.
+	 * QUERY_COMMANDS is allowed at CONFIGURATION scope.
+	 * TODO: Implement finer-grained opcode→scope mapping per AQ opcode.
+	 */
+	if (rpc->opcode == FWCTL_IETH_SEND_COMMANDS &&
+	    scope < FWCTL_RPC_DEBUG_WRITE) {
+		pr_debug(IETHCTL_LOG_PREFIX "rejected: SEND requires scope >= DEBUG_WRITE (got %u)\n",
+			 scope);
+		return false;
+	}
+
 	return true;
 }
 
@@ -67,19 +125,41 @@ static void *iethctl_fw_rpc(struct fwctl_uctx *uctx, enum fwctl_rpc_scope scope,
 	size_t buff_size;
 	int ret;
 
-	if (!iethctl_validate_rpc(rpc_in, scope))
-		return ERR_PTR(-EPERM);
+	/* Basic struct size check */
+	if (in_len < sizeof(struct fwctl_rpc_ieth))
+		return ERR_PTR(-EINVAL);
 
-	buff_size = max(in_len, *out_len);
+	pr_debug(IETHCTL_LOG_PREFIX "fw_rpc: opcode=%u scope=%u desc_len=%u payload_len=%u\n",
+		 rpc->opcode, scope, rpc->desc_len, rpc->payload_len);
+
+	if (!iethctl_validate_rpc(rpc, scope)) {
+		/* Determine specific error: invalid opcode vs invalid params */
+		if (rpc->opcode >= __FWCTL_IETH_CMD_MAX)
+			return ERR_PTR(-EOPNOTSUPP);
+		if (rpc->desc_len && rpc->desc_len != FWCTL_IETH_AQ_DESC_SIZE)
+			return ERR_PTR(-EINVAL);
+		if (rpc->payload_len > FWCTL_IETH_MAX_PAYLOAD)
+			return ERR_PTR(-EINVAL);
+		if (rpc->opcode == FWCTL_IETH_SEND_COMMANDS &&
+		    scope < FWCTL_RPC_DEBUG_WRITE)
+			return ERR_PTR(-EPERM);
+		return ERR_PTR(-EINVAL);
+	}
+
+	/* Ensure send callback is registered */
+	if (!ieth_dev->fwctl.send) {
+		pr_warn_once(IETHCTL_LOG_PREFIX "no send callback registered\n");
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
+	buff_size = rpc->payload_len;
 	if (buff_size) {
 		buff = kzalloc(buff_size, GFP_KERNEL);
 		if (!buff)
 			return ERR_PTR(-ENOMEM);
-	}
 
-	if (in_len) {
 		if (copy_from_user(buff, u64_to_user_ptr(rpc->payload),
-				   in_len)) {
+				   rpc->payload_len)) {
 			ret = -EFAULT;
 			goto free_buff;
 		}
@@ -99,19 +179,15 @@ static void *iethctl_fw_rpc(struct fwctl_uctx *uctx, enum fwctl_rpc_scope scope,
 		}
 	}
 
-	ret = ieth_dev->fwctl.send(ieth_dev, desc, rpc->desc_len, buff, in_len,
-				   buff_size);
+	ret = ieth_dev->fwctl.send(ieth_dev, desc, rpc->desc_len, buff,
+				   rpc->payload_len, buff_size);
+
+	pr_debug(IETHCTL_LOG_PREFIX "send returned: %d\n", ret);
+
 	if (ret)
 		goto free_desc;
 
-	if (*out_len) {
-		if (copy_to_user(u64_to_user_ptr(rpc->payload), buff,
-				 *out_len)) {
-			ret = -EFAULT;
-			goto free_desc;
-		}
-	}
-
+	/* Write back descriptor (contains completion status from FW) */
 	if (rpc->desc_len) {
 		if (copy_to_user(u64_to_user_ptr(rpc->desc), desc,
 				 rpc->desc_len)) {
@@ -120,20 +196,34 @@ static void *iethctl_fw_rpc(struct fwctl_uctx *uctx, enum fwctl_rpc_scope scope,
 		}
 	}
 
+	/* Write back payload (may contain response data from FW) */
+	if (rpc->payload_len) {
+		if (copy_to_user(u64_to_user_ptr(rpc->payload), buff,
+				 rpc->payload_len)) {
+			ret = -EFAULT;
+			goto free_desc;
+		}
+	}
+
 free_desc:
-	if (rpc->desc_len)
-		kfree(desc);
+	kfree(desc);
 free_buff:
-	if (buff_size)
-		kfree(buff);
+	kfree(buff);
 
 	if (ret)
 		return ERR_PTR(ret);
 
+	/*
+	 * All data transfer is handled via the nested user pointers in
+	 * fwctl_rpc_ieth. Tell the core there's no separate output buffer
+	 * to copy back — this prevents OOB reads on the inbuf allocation.
+	 */
+	*out_len = 0;
 	return rpc;
 }
 
 static const struct fwctl_ops iethctl_ops = {
+	.device_type = FWCTL_DEVICE_TYPE_IETH,
 	.uctx_size = sizeof(struct iethctl_uctx),
 	.open_uctx = iethctl_open_uctx,
 	.close_uctx = iethctl_close_uctx,

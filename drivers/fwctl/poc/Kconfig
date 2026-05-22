@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0
+config ICE_FWCTL_SHIM
+	tristate "Intel ice fwctl AdminQ shim (PoC)"
+	depends on PCI && FWCTL && ICE && KPROBES
+	select AUXILIARY_BUS
+	help
+	  PoC module that creates the ice.fwctl auxiliary device and provides a
+	  real AdminQ firmware command path for fwctl on Intel E800-series NICs.
+
+	  The stock 6.12 ice driver does not export ice_aq_send_cmd or create
+	  a fwctl auxiliary device. This shim resolves ice_aq_send_cmd via
+	  kprobe symbol lookup and on IBT kernels restores the sealed endbr64
+	  via a vmap writable alias so indirect calls are legal.
+
+	  Not needed on 7.1+ kernels where ice provides native fwctl support
+	  via ice_plug_fwctl(). Intended for development and PoC testing only.
+
+	  If unsure, say N.

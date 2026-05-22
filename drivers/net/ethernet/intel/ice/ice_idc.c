@@ -468,6 +468,7 @@ void ice_plug_fwctl(struct ice_pf *pf)
 	struct libie_ieth_dev *idev = &pf->idev;
 
 	idev->type = LIBIE_IETH_ICE;
+	idev->fwctl.send = ice_ctlq_fwctl_req;
 
 	idev->aux.name = "fwctl";
 	idev->aux.id = pf->hw.pf_id;

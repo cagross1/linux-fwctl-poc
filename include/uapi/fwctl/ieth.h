@@ -11,7 +11,13 @@
 enum fwctl_ieth_commands {
 	FWCTL_IETH_QUERY_COMMANDS = 0,
 	FWCTL_IETH_SEND_COMMANDS,
+	__FWCTL_IETH_CMD_MAX
 };
+
+/* AQ descriptor size (struct libie_aq_desc) */
+#define FWCTL_IETH_AQ_DESC_SIZE		32
+/* Maximum payload size for a single RPC (4 KiB) */
+#define FWCTL_IETH_MAX_PAYLOAD		4096
 
 /**
  * struct fwctl_info_ieth - ioctl(FWCTL_INFO) out_device_data
